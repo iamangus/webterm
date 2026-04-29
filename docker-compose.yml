@@ -1,0 +1,14 @@
+services:
+  webterm:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - USER=user
+      - PORT=8080
+    volumes:
+      - home-data:/home
+    restart: unless-stopped
+
+volumes:
+  home-data:

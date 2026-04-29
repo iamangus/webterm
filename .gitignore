@@ -1,0 +1,27 @@
+# Binaries
+/webterm
+/webterm.exe
+
+# Build artifacts
+/tmp/
+*.swp
+*.swo
+*~
+
+# Environment
+.env
+
+# IDE / Editor
+.vscode/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+vendor/
+
+# Air live-reload
+tmp/
