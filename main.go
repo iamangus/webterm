@@ -32,6 +32,7 @@ func main() {
 	}
 
 	fileSys := NewFileSystem(username)
+	initOpenCode()
 
 	distFS, err := fs.Sub(frontend.Dist, "dist")
 	if err != nil {
@@ -57,6 +58,10 @@ func main() {
 	mux.HandleFunc("POST /api/git/commit", handleGitCommit(fileSys))
 	mux.HandleFunc("GET /api/git/branch", handleGitBranchGet(fileSys))
 	mux.HandleFunc("POST /api/git/branch", handleGitBranchPost(fileSys))
+
+	// OpenCode
+	mux.HandleFunc("GET /api/opencode/status", handleOCStatus)
+	mux.HandleFunc("/api/opencode/proxy/", handleOCProxy)
 
 	// SPA catch-all — serves index.html for client-side routing
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
