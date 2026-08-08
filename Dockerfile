@@ -1,4 +1,12 @@
-FROM golang:1.24-alpine AS builder
+FROM node:22-alpine AS frontend-builder
+
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm ci --no-audit 2>/dev/null || npm install --no-audit
+COPY frontend/ ./
+RUN npm run build
+
+FROM golang:1.24-alpine AS go-builder
 
 RUN apk add --no-cache gcc musl-dev
 
@@ -8,6 +16,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+COPY --from=frontend-builder /frontend/dist ./frontend/dist
 
 RUN CGO_ENABLED=0 go build -o webterm .
 
@@ -23,9 +32,7 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 
-COPY --from=builder /app/webterm /app/webterm
-COPY templates/ /app/templates/
-COPY static/ /app/static/
+COPY --from=go-builder /app/webterm /app/webterm
 
 RUN adduser -D -h /home/user user 2>/dev/null || true
 

@@ -23,5 +23,9 @@ Thumbs.db
 # Go
 vendor/
 
+# Frontend
+/frontend/dist
+/frontend/node_modules
+
 # Air live-reload
 tmp/

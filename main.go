@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"html/template"
+	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
+
+	frontend "webterm/frontend"
 )
 
 var upgrader = websocket.Upgrader{
@@ -27,44 +31,60 @@ func main() {
 		log.Fatal("USER environment variable is required")
 	}
 
-	fs := NewFileSystem(username)
-	tmpl := template.Must(template.ParseGlob("templates/*.html"))
+	fileSys := NewFileSystem(username)
+
+	distFS, err := fs.Sub(frontend.Dist, "dist")
+	if err != nil {
+		log.Fatalf("failed to load embedded frontend: %v", err)
+	}
+	fileServer := http.FileServer(http.FS(distFS))
 
 	mux := http.NewServeMux()
 
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
-
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/~", http.StatusFound)
-			return
-		}
-		http.NotFound(w, r)
-	})
-
-	mux.HandleFunc("/~/", handleIDE(tmpl, fs))
-	mux.HandleFunc("/~", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/~" {
-			http.Redirect(w, r, "/~/", http.StatusFound)
-			return
-		}
-		http.NotFound(w, r)
-	})
-
-	mux.HandleFunc("/api/fs/list", handleFSList(fs))
-	mux.HandleFunc("/api/fs/tree", handleFSTree(fs))
-	mux.HandleFunc("/api/fs/mkdir", handleFSMkdir(fs))
-	mux.HandleFunc("/api/fs/delete", handleFSDelete(fs))
-	mux.HandleFunc("/api/fs/rename", handleFSRename(fs))
-	mux.HandleFunc("/api/files/read", handleFileRead(fs))
-	mux.HandleFunc("/api/files/write", handleFileWrite(fs))
-	mux.HandleFunc("/api/search", handleSearch(fs))
+	// API routes — registered first, take priority
+	mux.HandleFunc("GET /api/fs/list", handleFSList(fileSys))
+	mux.HandleFunc("POST /api/fs/mkdir", handleFSMkdir(fileSys))
+	mux.HandleFunc("POST /api/fs/delete", handleFSDelete(fileSys))
+	mux.HandleFunc("POST /api/fs/rename", handleFSRename(fileSys))
+	mux.HandleFunc("GET /api/files/read", handleFileRead(fileSys))
+	mux.HandleFunc("POST /api/files/write", handleFileWrite(fileSys))
+	mux.HandleFunc("GET /api/search", handleSearch(fileSys))
 	mux.HandleFunc("/api/terminal/ws", handleTerminal(username))
-	mux.HandleFunc("/api/git/status", handleGitStatus(fs))
-	mux.HandleFunc("/api/git/log", handleGitLog(fs))
-	mux.HandleFunc("/api/git/diff", handleGitDiff(fs))
-	mux.HandleFunc("/api/git/commit", handleGitCommit(fs))
-	mux.HandleFunc("/api/git/branch", handleGitBranch(fs))
+	mux.HandleFunc("POST /api/terminal/exec", handleTerminalExec(username))
+	mux.HandleFunc("GET /api/git/status", handleGitStatus(fileSys))
+	mux.HandleFunc("GET /api/git/log", handleGitLog(fileSys))
+	mux.HandleFunc("GET /api/git/diff", handleGitDiff(fileSys))
+	mux.HandleFunc("POST /api/git/commit", handleGitCommit(fileSys))
+	mux.HandleFunc("GET /api/git/branch", handleGitBranchGet(fileSys))
+	mux.HandleFunc("POST /api/git/branch", handleGitBranchPost(fileSys))
+
+	// SPA catch-all — serves index.html for client-side routing
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
+
+		assetPath := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), "./")
+		if assetPath == "" {
+			assetPath = "index.html"
+		}
+
+		info, err := fs.Stat(distFS, assetPath)
+		if err != nil || info.IsDir() {
+			// SPA fallback: serve index.html for client-side routing
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			f, err := distFS.Open("index.html")
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			defer f.Close()
+			io.Copy(w, f)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	})
 
 	addr := ":8080"
 	if port := os.Getenv("PORT"); port != "" {
@@ -75,28 +95,9 @@ func main() {
 	log.Fatal(http.ListenAndServe(addr, mux))
 }
 
-func handleIDE(tmpl *template.Template, fs *FileSystem) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		relPath := strings.TrimPrefix(r.URL.Path, "/~")
-		if relPath == "" || relPath == "/" {
-			relPath = "/"
-		}
-
-		data := struct {
-			RootPath    string
-			CurrentPath string
-			Username    string
-		}{
-			RootPath:    relPath,
-			CurrentPath: relPath,
-			Username:    filepath.Base(fs.Root()),
-		}
-
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := tmpl.ExecuteTemplate(w, "layout.html", data); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-		}
-	}
+func readJSONBody(r *http.Request, v interface{}) error {
+	defer r.Body.Close()
+	return json.NewDecoder(r.Body).Decode(v)
 }
 
 func handleFSList(fs *FileSystem) http.HandlerFunc {
@@ -117,118 +118,71 @@ func handleFSList(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func handleFSTree(fs *FileSystem) http.HandlerFunc {
+func handleFSMkdir(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Query().Get("path")
-		if path == "" {
-			path = "/"
+		var body struct {
+			Path string `json:"path"`
 		}
-
-		entries, err := fs.ListDir(path)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
 			return
 		}
-
-		w.Header().Set("Content-Type", "text/html")
-		tmpl, err := template.New("tree-items").Parse(treeItemsTemplate)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		tmpl.Execute(w, entries)
-	}
-}
-
-const treeItemsTemplate = `
-{{range .}}
-<div class="tree-item" data-path="{{.Path}}" data-is-dir="{{.IsDir}}">
-  <div class="tree-item-row" onclick="treeItemClick(this)" data-path="{{.Path}}" data-is-dir="{{.IsDir}}" style="padding: 3px 8px; font-size: 13px; border-radius: 5px;">
-    {{if .IsDir}}
-    <span class="tree-chevron" data-lucide="chevron-right" style="width:14px;height:14px;"></span>
-    <span class="tree-icon" data-lucide="folder" style="width:16px;height:16px;"></span>
-    {{else}}
-    <span class="tree-chevron" style="width:14px"></span>
-    <span class="tree-icon file-icon" data-lucide="file-text" data-ext="{{.Name}}" style="width:16px;height:16px;"></span>
-    {{end}}
-    <span class="tree-name truncate">{{.Name}}</span>
-  </div>
-  {{if .IsDir}}
-  <div class="tree-children" data-path="{{.Path}}"></div>
-  {{end}}
-</div>
-{{end}}
-`
-
-func handleFSMkdir(fs *FileSystem) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-
-		path := r.FormValue("path")
-		if path == "" {
+		if body.Path == "" {
 			http.Error(w, "path is required", http.StatusBadRequest)
 			return
 		}
-
-		if err := fs.CreateDir(path); err != nil {
+		if err := fileSys.CreateDir(body.Path); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func handleFSDelete(fs *FileSystem) http.HandlerFunc {
+func handleFSDelete(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
 			return
 		}
-
-		path := r.FormValue("path")
-		if path == "" {
+		if body.Path == "" {
 			http.Error(w, "path is required", http.StatusBadRequest)
 			return
 		}
-
-		if err := fs.Delete(path); err != nil {
+		if err := fileSys.Delete(body.Path); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func handleFSRename(fs *FileSystem) http.HandlerFunc {
+func handleFSRename(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		var body struct {
+			OldPath string `json:"old_path"`
+			NewPath string `json:"new_path"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
 			return
 		}
-
-		oldPath := r.FormValue("old_path")
-		newPath := r.FormValue("new_path")
-		if oldPath == "" || newPath == "" {
+		if body.OldPath == "" || body.NewPath == "" {
 			http.Error(w, "old_path and new_path are required", http.StatusBadRequest)
 			return
 		}
-
-		if err := fs.Rename(oldPath, newPath); err != nil {
+		if err := fileSys.Rename(body.OldPath, body.NewPath); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func handleFileRead(fs *FileSystem) http.HandlerFunc {
+func handleFileRead(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Query().Get("path")
 		if path == "" {
@@ -236,7 +190,7 @@ func handleFileRead(fs *FileSystem) http.HandlerFunc {
 			return
 		}
 
-		content, err := fs.ReadFile(path)
+		content, err := fileSys.ReadFile(path)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -250,21 +204,22 @@ func handleFileRead(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func handleFileWrite(fs *FileSystem) http.HandlerFunc {
+func handleFileWrite(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		var body struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
 			return
 		}
-
-		path := r.FormValue("path")
-		content := r.FormValue("content")
-		if path == "" {
+		if body.Path == "" {
 			http.Error(w, "path is required", http.StatusBadRequest)
 			return
 		}
 
-		if err := fs.WriteFile(path, content); err != nil {
+		if err := fileSys.WriteFile(body.Path, body.Content); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -281,7 +236,7 @@ type SearchResult struct {
 	Path string `json:"path"`
 }
 
-func handleSearch(fs *FileSystem) http.HandlerFunc {
+func handleSearch(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query().Get("q")
 		searchPath := r.URL.Query().Get("path")
@@ -301,9 +256,9 @@ func handleSearch(fs *FileSystem) http.HandlerFunc {
 		var results []SearchResult
 
 		if searchType == "filename" {
-			results = searchByFilename(fs, query, searchPath)
+			results = searchByFilename(fileSys, query, searchPath)
 		} else {
-			results = searchByContent(fs, query, searchPath)
+			results = searchByContent(fileSys, query, searchPath)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -311,9 +266,9 @@ func handleSearch(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func searchByFilename(fs *FileSystem, query, searchPath string) []SearchResult {
+func searchByFilename(fileSys *FileSystem, query, searchPath string) []SearchResult {
 	var results []SearchResult
-	abs, err := fs.resolvePath(searchPath)
+	abs, err := fileSys.resolvePath(searchPath)
 	if err != nil {
 		return results
 	}
@@ -327,7 +282,7 @@ func searchByFilename(fs *FileSystem, query, searchPath string) []SearchResult {
 			return nil
 		}
 		if strings.Contains(strings.ToLower(d.Name()), pattern) {
-			rel, _ := filepath.Rel(fs.root, path)
+			rel, _ := filepath.Rel(fileSys.root, path)
 			results = append(results, SearchResult{
 				File: d.Name(),
 				Path: "/" + rel,
@@ -340,9 +295,9 @@ func searchByFilename(fs *FileSystem, query, searchPath string) []SearchResult {
 	return results
 }
 
-func searchByContent(fs *FileSystem, query, searchPath string) []SearchResult {
+func searchByContent(fileSys *FileSystem, query, searchPath string) []SearchResult {
 	var results []SearchResult
-	abs, err := fs.resolvePath(searchPath)
+	abs, err := fileSys.resolvePath(searchPath)
 	if err != nil {
 		return results
 	}
@@ -379,7 +334,7 @@ func searchByContent(fs *FileSystem, query, searchPath string) []SearchResult {
 		}
 
 		lines := strings.Split(string(data), "\n")
-		rel, _ := filepath.Rel(fs.root, path)
+		rel, _ := filepath.Rel(fileSys.root, path)
 
 		for i, line := range lines {
 			locs := re.FindStringIndex(line)
@@ -422,12 +377,14 @@ func handleTerminal(username string) http.HandlerFunc {
 		cmd.Env = append(os.Environ(),
 			fmt.Sprintf("HOME=/home/%s", username),
 			"TERM=xterm-256color",
+			"COLUMNS=120",
+			"LINES=40",
 		)
 
 		homeDir := fmt.Sprintf("/home/%s", username)
 		cmd.Dir = homeDir
 
-		ptmx, err := pty.Start(cmd)
+		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
 		if err != nil {
 			log.Printf("PTY start error: %v", err)
 			return
@@ -459,6 +416,15 @@ func handleTerminal(username string) http.HandlerFunc {
 					return
 				}
 				if len(msg) > 0 {
+					var resize struct {
+						Type string `json:"type"`
+						Cols uint16 `json:"cols"`
+						Rows uint16 `json:"rows"`
+					}
+					if json.Unmarshal(msg, &resize) == nil && resize.Type == "resize" && resize.Cols > 0 && resize.Rows > 0 {
+						pty.Setsize(ptmx, &pty.Winsize{Rows: resize.Rows, Cols: resize.Cols})
+						continue
+					}
 					ptmx.Write(msg)
 				}
 			}
@@ -468,9 +434,57 @@ func handleTerminal(username string) http.HandlerFunc {
 	}
 }
 
-func runGit(fs *FileSystem, args ...string) (string, error) {
+func handleTerminalExec(username string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Command string `json:"command"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
+			return
+		}
+		if body.Command == "" {
+			http.Error(w, "command is required", http.StatusBadRequest)
+			return
+		}
+
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/bash"
+		}
+		homeDir := fmt.Sprintf("/home/%s", username)
+
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, shell, "-c", body.Command)
+		cmd.Dir = homeDir
+		cmd.Env = append(os.Environ(),
+			fmt.Sprintf("HOME=%s", homeDir),
+			"TERM=xterm-256color",
+		)
+
+		out, err := cmd.CombinedOutput()
+		result := map[string]interface{}{
+			"output":   string(out),
+			"exitCode": 0,
+		}
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				result["exitCode"] = ee.ExitCode()
+				result["error"] = string(out)
+			} else {
+				result["exitCode"] = -1
+				result["error"] = err.Error()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+	}
+}
+
+func runGit(fileSys *FileSystem, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
-	cmd.Dir = fs.Root()
+	cmd.Dir = fileSys.Root()
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -481,15 +495,15 @@ type GitFileStatus struct {
 	Status string `json:"status"`
 }
 
-func handleGitStatus(fs *FileSystem) http.HandlerFunc {
+func handleGitStatus(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		result := map[string]interface{}{}
 
-		if branch, err := runGit(fs, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		if branch, err := runGit(fileSys, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 			result["branch"] = strings.TrimSpace(branch)
 		}
 
-		if out, err := runGit(fs, "status", "--porcelain=v1"); err == nil {
+		if out, err := runGit(fileSys, "status", "--porcelain=v1"); err == nil {
 			var staged, modified, untracked []GitFileStatus
 			lines := strings.Split(strings.TrimSpace(out), "\n")
 			for _, line := range lines {
@@ -498,7 +512,7 @@ func handleGitStatus(fs *FileSystem) http.HandlerFunc {
 				}
 				xy := line[:2]
 				file := line[3:]
-				rel, _ := filepath.Rel(fs.Root(), filepath.Join(fs.Root(), file))
+				rel, _ := filepath.Rel(fileSys.Root(), filepath.Join(fileSys.Root(), file))
 				entry := GitFileStatus{Name: filepath.Base(file), Path: "/" + rel}
 
 				switch xy {
@@ -530,14 +544,14 @@ type GitLogEntry struct {
 	Date    string `json:"date"`
 }
 
-func handleGitLog(fs *FileSystem) http.HandlerFunc {
+func handleGitLog(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		limit := r.URL.Query().Get("limit")
 		if limit == "" {
 			limit = "20"
 		}
 
-		out, err := runGit(fs, "log", "--pretty=format:%H|%an|%ai|%s", "-n", limit)
+		out, err := runGit(fileSys, "log", "--pretty=format:%H|%an|%ai|%s", "-n", limit)
 		if err != nil {
 			http.Error(w, "not a git repository", http.StatusBadRequest)
 			return
@@ -562,7 +576,7 @@ func handleGitLog(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func handleGitDiff(fs *FileSystem) http.HandlerFunc {
+func handleGitDiff(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ref := r.URL.Query().Get("ref")
 		args := []string{"diff", "--color=never"}
@@ -570,7 +584,7 @@ func handleGitDiff(fs *FileSystem) http.HandlerFunc {
 			args = append(args, ref)
 		}
 
-		out, err := runGit(fs, args...)
+		out, err := runGit(fileSys, args...)
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"diff": ""})
@@ -582,25 +596,26 @@ func handleGitDiff(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func handleGitCommit(fs *FileSystem) http.HandlerFunc {
+func handleGitCommit(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		var body struct {
+			Message string `json:"message"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
 			return
 		}
-
-		message := r.FormValue("message")
-		if message == "" {
+		if body.Message == "" {
 			http.Error(w, "message is required", http.StatusBadRequest)
 			return
 		}
 
-		if _, err := runGit(fs, "add", "-A"); err != nil {
+		if _, err := runGit(fileSys, "add", "-A"); err != nil {
 			http.Error(w, "git add failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 
-		if out, err := runGit(fs, "commit", "-m", message); err != nil {
+		if out, err := runGit(fileSys, "commit", "-m", body.Message); err != nil {
 			http.Error(w, "git commit failed: "+string(out)+" "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -610,52 +625,54 @@ func handleGitCommit(fs *FileSystem) http.HandlerFunc {
 	}
 }
 
-func handleGitBranch(fs *FileSystem) http.HandlerFunc {
+func handleGitBranchGet(fileSys *FileSystem) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			out, err := runGit(fs, "branch", "--list")
-			if err != nil {
-				http.Error(w, "not a git repository", http.StatusBadRequest)
-				return
-			}
-
-			var branches []string
-			var current string
-			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				name := strings.TrimSpace(line)
-				if strings.HasPrefix(name, "* ") {
-					current = name[2:]
-					branches = append(branches, current)
-				} else if name != "" {
-					branches = append(branches, name)
-				}
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"current":  current,
-				"branches": branches,
-			})
+		out, err := runGit(fileSys, "branch", "--list")
+		if err != nil {
+			http.Error(w, "not a git repository", http.StatusBadRequest)
 			return
 		}
 
-		if r.Method == http.MethodPost {
-			branch := r.FormValue("branch")
-			if branch == "" {
-				http.Error(w, "branch is required", http.StatusBadRequest)
-				return
+		var branches []string
+		var current string
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			name := strings.TrimSpace(line)
+			if strings.HasPrefix(name, "* ") {
+				current = name[2:]
+				branches = append(branches, current)
+			} else if name != "" {
+				branches = append(branches, name)
 			}
+		}
 
-			if _, err := runGit(fs, "checkout", branch); err != nil {
-				http.Error(w, "checkout failed: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"current":  current,
+			"branches": branches,
+		})
+	}
+}
 
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+func handleGitBranchPost(fileSys *FileSystem) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Branch string `json:"branch"`
+		}
+		if err := readJSONBody(r, &body); err != nil {
+			http.Error(w, "invalid json body", http.StatusBadRequest)
+			return
+		}
+		if body.Branch == "" {
+			http.Error(w, "branch is required", http.StatusBadRequest)
 			return
 		}
 
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		if _, err := runGit(fileSys, "checkout", body.Branch); err != nil {
+			http.Error(w, "checkout failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	}
 }

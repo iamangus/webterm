@@ -9,7 +9,7 @@ This project uses [Air](https://github.com/cosmtrek/air) for live reloading. The
 After making changes, use the browser tool to verify the app by navigating to:
 
 ```
-https://code-app.srvd.site/
+https://app.srvd.site/~/
 ```
 
 No additional build or test commands are required because Air handles live reloading.
